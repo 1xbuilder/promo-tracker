@@ -25,7 +25,7 @@ const DEF_SETTINGS = {
   flatsPerFloorEntrance: 3.5,
   cardsPerEntrance: 4,    // визиток на подъезд не больше (2 у домофона + 2 на видном месте)
   labels: true,
-  center: [83.776, 53.348], zoom: 13,   // Барнаул
+  center: [73.37, 54.98], zoom: 12,   // Омск
 };
 
 /* ---------- состояние ---------- */
@@ -36,14 +36,15 @@ function loadState() {
     if (s) {
       s.settings = deepMerge(structuredClone(DEF_SETTINGS), s.settings || {});
       s.zones ||= []; s.shifts ||= []; s.active ||= null;
-      if ((s.ver || 1) < 2) {   // 05.12: ставки и калибровка заказчика
-        Object.assign(s.settings, { rates: { ...DEF_SETTINGS.rates }, m2PerFlat: 70, flatsPerFloorEntrance: 3.5 });
-        s.ver = 2;
+      if ((s.ver || 1) < 3) {   // 05.12: город — Омск, готовые зоны
+        if ((s.ver || 1) < 2) Object.assign(s.settings, { rates: { ...DEF_SETTINGS.rates }, m2PerFlat: 70, flatsPerFloorEntrance: 3.5 });
+        s.settings.center = DEF_SETTINGS.center; s.settings.zoom = DEF_SETTINGS.zoom;
+        s.ver = 3;
       }
       return s;
     }
   } catch (e) { console.warn(e); }
-  return { ver: 2, settings: structuredClone(DEF_SETTINGS), zones: [], shifts: [], active: null };
+  return { ver: 3, settings: structuredClone(DEF_SETTINGS), zones: [], shifts: [], active: null };
 }
 function deepMerge(a, b) {
   for (const k in b) {
@@ -157,6 +158,8 @@ function classify(tags, area, inRes) {
   if (SKIP.has(b) || tags['disused:building'] || tags['abandoned']) return null;
   const lv = parseFloat(tags['building:levels']) || 0;
   const fl = parseInt(tags['building:flats']) || 0;
+  // ошибки разметки OSM: целый квартал/участок помечен как один дом (в Омске были «дома» на 644 000 кв.)
+  if (fl > 1500 || (!fl && area > 15000)) return null;
   const biz = tags.shop || tags.amenity || tags.office || tags.craft || tags.tourism || tags.leisure;
   let t;
   if (APT.has(b)) {
@@ -584,6 +587,27 @@ function exportGeo() {
   download(`zones_${new Date().toISOString().slice(0, 10)}.geojson`, JSON.stringify(fc));
 }
 
+/* ---------- готовые зоны города (нарезаны заранее по OSM, по ~2000 листовок) ---------- */
+const PRESET_URL = 'data/omsk.json';
+async function loadPreset(manual) {
+  try {
+    const r = await fetch(PRESET_URL, { cache: 'no-cache' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    // готовые зоны заменяем, свои (нарисованные/импортированные) и уже взятые в работу — оставляем
+    const keep = S.zones.filter(z => z.source !== 'preset' || z.status !== 'free' || z.promoter);
+    const names = new Set(keep.map(z => z.name));
+    S.zones = keep.concat(d.zones.filter(z => !names.has(z.name)).map(z => ({
+      id: uid(), name: z.name, coords: z.coords, style: {}, plan: z.plan, status: 'free', promoter: '',
+      buildings: z.buildings, source: 'preset',
+    })));
+    S.presetLoaded = d.made;
+    save(); renderZones(); renderSide();
+    if (manual && zoneCol?.getLength()) map.setBounds(zoneCol.getBounds(), { checkZoomRange: true, zoomMargin: 30 });
+    toast(`Готовые зоны: ${d.city}, ${d.zones.length} шт.`);
+  } catch (e) { toast('Не удалось загрузить готовые зоны: ' + e.message); }
+}
+
 /* ---------- карта ---------- */
 let map, zoneCol, labelCol, previewCol, bm, trackLine, meMark, drawPoly = null;
 const zonePolys = new Map(), zoneLabels = new Map();
@@ -615,7 +639,9 @@ function initMap() {
   bm.objects.events.add('click', e => fixBuilding(e.get('objectId')));
   map.events.add('boundschange', e => {
     S.settings.center = e.get('newCenter'); S.settings.zoom = e.get('newZoom'); save();
+    labelCol.options.set('visible', e.get('newZoom') >= 13);   // на весь город цифры сливаются — прячем
   });
+  labelCol.options.set('visible', map.getZoom() >= 13);
   renderZones();
   if (S.active) {
     trackLine.geometry.setCoordinates(S.active.track.map(p => [p[0], p[1]]));
@@ -1098,6 +1124,7 @@ function tabSet() {
     <label><input type="checkbox" data-s="labels" ${s.labels ? 'checked' : ''}> Цифры листовок на карте</label>
     <h3>Данные</h3>
     <div class="btns">
+      <button class="b" data-act="preset">Загрузить готовые зоны Омска</button>
       <button class="b" data-act="impGeo">Импорт GeoJSON (из Конструктора)</button>
       <button class="b" data-act="expGeo" ${S.zones.length ? '' : 'disabled'}>Экспорт GeoJSON (в Конструктор)</button>
       <button class="b" data-act="backup">Резервная копия</button>
@@ -1150,6 +1177,7 @@ const ACT = {
         s.totals.leaflets, s.totals.cards, s.totals.posters, s.houses, s.km.toFixed(2).replace('.', ','), String(s.pay).replace('.', ',')]));
     download('smeny.csv', '﻿' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n'), 'text/csv');
   },
+  preset: () => loadPreset(true),
   impGeo: () => $('#fileGeo').click(),
   expGeo: () => exportGeo(),
   backup: () => download(`promo-tracker_${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(S)),
@@ -1220,6 +1248,6 @@ function bindUI() {
 bindUI();
 renderSide();
 renderSum();
-loadYmaps().then(initMap).catch(e => {
+loadYmaps().then(() => { initMap(); if (!S.zones.length && !S.presetLoaded) loadPreset(false); }).catch(e => {
   $('#map').innerHTML = `<div class="maploading">Карта не загрузилась: ${esc(e.message)}.<br>Проверь интернет и ключ в web/config.js</div>`;
 });
