@@ -57,7 +57,8 @@ let saveT;
 function save() {
   clearTimeout(saveT);
   saveT = setTimeout(() => {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(S)); }
+    // дома готовых зон не храним (иначе >4 МБ, у Safari лимит 5 МБ) — они берутся из data/*.json
+    try { localStorage.setItem(LS_KEY, JSON.stringify(S, function (k, v) { return k === 'buildings' && this.source === 'preset' ? undefined : v; })); }
     catch (e) { toast('Не удалось сохранить: ' + e.message); }
   }, 200);
 }
@@ -588,23 +589,41 @@ function exportGeo() {
 }
 
 /* ---------- готовые зоны города (нарезаны заранее по OSM, по ~2000 листовок) ---------- */
-const PRESET_URL = 'data/omsk.json';
+// многоэтажки (М-…) и частный сектор (Ч-…: 1 дом = 1 листовка, без расклейки и визиток)
+const PRESET_VER = 2;   // поднять, когда меняются файлы data/ — у всех подтянутся новые зоны
+const PRESET_URLS = ['data/omsk.json', 'data/omsk_private.json'];
+function fetchPresets() {
+  return Promise.all(PRESET_URLS.map(async u => {
+    const r = await fetch(u, { cache: 'no-cache' });
+    if (!r.ok) throw new Error(u + ': HTTP ' + r.status);
+    const d = await r.json(); d.zones.forEach(z => z.kind = d.kind === 'private' ? 'private' : 'apt'); return d;
+  }));
+}
+async function attachPresetBuildings() {
+  const need = S.zones.filter(z => z.source === 'preset' && !z.buildings);
+  if (!need.length) return;
+  try {
+    const byName = new Map((await fetchPresets()).flatMap(d => d.zones).map(z => [z.name, z.buildings]));
+    need.forEach(z => { z.buildings = byName.get(z.name) || null; });
+    showBuildings();
+  } catch (e) { console.warn('дома готовых зон', e); }
+}
 async function loadPreset(manual) {
   try {
-    const r = await fetch(PRESET_URL, { cache: 'no-cache' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const d = await r.json();
+    const parts = await fetchPresets();
+    const d = { city: parts[0].city, zones: parts.flatMap(x => x.zones) };
     // готовые зоны заменяем, свои (нарисованные/импортированные) и уже взятые в работу — оставляем
     const keep = S.zones.filter(z => z.source !== 'preset' || z.status !== 'free' || z.promoter);
     const names = new Set(keep.map(z => z.name));
     S.zones = keep.concat(d.zones.filter(z => !names.has(z.name)).map(z => ({
       id: uid(), name: z.name, coords: z.coords, style: {}, plan: z.plan, status: 'free', promoter: '',
-      buildings: z.buildings, source: 'preset',
+      buildings: z.buildings, source: 'preset', kind: z.kind,
     })));
-    S.presetLoaded = d.made;
+    S.presetLoaded = parts[0].made; S.presetVer = PRESET_VER;
     save(); renderZones(); renderSide();
     if (manual && zoneCol?.getLength()) map.setBounds(zoneCol.getBounds(), { checkZoomRange: true, zoomMargin: 30 });
-    toast(`Готовые зоны: ${d.city}, ${d.zones.length} шт.`);
+    const np = d.zones.filter(z => z.kind === 'private').length;
+    toast(`Готовые зоны: ${d.city} — многоэтажки ${d.zones.length - np}, частный сектор ${np}`);
   } catch (e) { toast('Не удалось загрузить готовые зоны: ' + e.message); }
 }
 
@@ -654,6 +673,7 @@ function zoneColor(z) {
   const st = STATUS[z.status] || STATUS.free;
   if (st.c) return { fill: st.c, fo: 0.55, stroke: '#1b3a5c' };
   const s = z.style || {};
+  if (z.kind === 'private' && !s.fill) return { fill: '#ffcc80', fo: 0.35, stroke: '#8d5a2b' };
   return { fill: s.fill || '#ffffff', fo: s.fill ? (s.fillOpacity ?? 0.6) : 0.35, stroke: s.stroke || '#1b4f8a' };
 }
 function devClass(v, norm) {
@@ -671,6 +691,14 @@ function devText(v, norm) {
 function balloonHtml(z) {
   const n = S.settings.norm, p = z.plan;
   const row = (t, v, nv) => `<tr><td>${t}</td><td class="n">${fmt(v)}</td><td class="hint">из ${fmt(nv)}</td><td><span class="num ${devClass(v, nv)}">${devText(v, nv)}</span></td></tr>`;
+  if (z.kind === 'private') {
+    let h = `<div class="bl"><b>${esc(z.name)}</b> · частный сектор<table>${row('Листовки', p.leaflets, n.leaflets)}</table>`;
+    h += `<div class="hint">Только листовки по ящикам: 1 дом = 1 листовка. Расклейки и визиток нет.</div>`;
+    h += `<div>Статус: <b>${STATUS[z.status].t}</b>${z.promoter ? ' · ' + esc(z.promoter) : ''}</div>`;
+    if (z.done) h += `<div>Сделано: ${fmt(z.done.leaflets)} лист.</div>`;
+    if (z.buildings) h += `<div class="hint">Домов: ${z.buildings.length}</div>`;
+    return h + '</div>';
+  }
   let h = `<div class="bl"><b>${esc(z.name)}</b><table>${row('Листовки', p.leaflets, n.leaflets)}${row('Визитки', p.cards, n.cards)}${row('Расклейка', p.posters, n.posters)}</table>`;
   if (p.entrances) h += `<div class="hint">Подъездов ≈ ${p.entrances}: расклейка 1 на подъезд, визиток до ${S.settings.cardsPerEntrance} на подъезд</div>`;
   h += `<div>Статус: <b>${STATUS[z.status].t}</b>${z.promoter ? ' · ' + esc(z.promoter) : ''}</div>`;
@@ -757,6 +785,7 @@ function fixBuilding(id) {
     b.f = +m[1]; if (m[2]) b.e = +m[2]; b.fix = 1;
   }
   z.plan = { ...planFromBuildings(z.buildings) };
+  if (z.source === 'preset') z.source = 'edited';   // правленые дома храним у себя
   save(); refreshZone(z); renderSum(); showBuildings(); renderSide();
   toast(`${z.name}: теперь ${fmt(z.plan.leaflets)} листовок`);
 }
@@ -852,7 +881,7 @@ async function countZone(z) {
   try {
     const { blds } = await fetchBuildings([z.coords]);
     const old = z.plan.leaflets;
-    z.buildings = blds; z.planOld = z.plan; z.plan = planFromBuildings(blds);
+    z.buildings = blds; z.planOld = z.plan; if (z.source === 'preset') z.source = 'edited'; z.plan = planFromBuildings(blds);
     save(); refreshZone(z); renderSum(); showBuildings(); renderSide();
     toast(`${z.name}: было ${fmt(old)} → по домам ${fmt(z.plan.leaflets)} листовок`);
   } catch (e) { toast('Ошибка: ' + e.message); }
@@ -996,7 +1025,7 @@ function tabZones() {
     return `<div class="zi ${z.id === sel ? 'sel' : ''}" data-act="sel" data-id="${z.id}">
       <input type="checkbox" data-act="chk" data-id="${z.id}" ${checked.has(z.id) ? 'checked' : ''} title="Отметить для перенарезки">
       <span class="dot" style="background:${col.fill}"></span>
-      <span class="nm">${esc(z.name)}<br><small>${STATUS[z.status].t}${z.promoter ? ' · ' + esc(z.promoter) : ''} · виз ${z.plan.cards} · раскл ${z.plan.posters}</small></span>
+      <span class="nm">${esc(z.name)}<br><small>${STATUS[z.status].t}${z.promoter ? ' · ' + esc(z.promoter) : ''} · ${z.kind === 'private' ? 'частный сектор' : `виз ${z.plan.cards} · раскл ${z.plan.posters}`}</small></span>
       <span class="num ${devClass(z.plan.leaflets, n.leaflets)}">${z.plan.leaflets ? fmt(z.plan.leaflets) : '?'}</span></div>`;
   }).join('') + `</div>`;
   if (checked.size) h += `<div class="btns"><button class="b primary" data-act="recutChecked">Перенарезать отмеченные (${checked.size}) по ${fmt(n.leaflets)}</button><button class="b" data-act="unchk">Снять отметки</button></div>`;
@@ -1124,7 +1153,7 @@ function tabSet() {
     <label><input type="checkbox" data-s="labels" ${s.labels ? 'checked' : ''}> Цифры листовок на карте</label>
     <h3>Данные</h3>
     <div class="btns">
-      <button class="b" data-act="preset">Загрузить готовые зоны Омска</button>
+      <button class="b" data-act="preset">Загрузить готовые зоны Омска (многоэтажки + частный сектор)</button>
       <button class="b" data-act="impGeo">Импорт GeoJSON (из Конструктора)</button>
       <button class="b" data-act="expGeo" ${S.zones.length ? '' : 'disabled'}>Экспорт GeoJSON (в Конструктор)</button>
       <button class="b" data-act="backup">Резервная копия</button>
@@ -1248,6 +1277,6 @@ function bindUI() {
 bindUI();
 renderSide();
 renderSum();
-loadYmaps().then(() => { initMap(); if (!S.zones.length && !S.presetLoaded) loadPreset(false); }).catch(e => {
+loadYmaps().then(() => { initMap(); if ((S.presetVer || 0) < PRESET_VER && (!S.zones.length || S.presetLoaded)) loadPreset(false); else attachPresetBuildings(); }).catch(e => {
   $('#map').innerHTML = `<div class="maploading">Карта не загрузилась: ${esc(e.message)}.<br>Проверь интернет и ключ в web/config.js</div>`;
 });
