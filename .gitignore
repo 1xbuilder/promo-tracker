@@ -1,0 +1,8 @@
+web/config.js
+*.secret.txt
+*.env
+.env
+# внутренние заметки — не в публичный репозиторий
+PROJECT_STATE.md
+SECURITY_CHECK.md
+start.cmd
