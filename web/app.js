@@ -25,6 +25,7 @@ const DEF_SETTINGS = {
   flatsPerFloorEntrance: 3.5,
   cardsPerEntrance: 4,    // визиток на подъезд не больше (2 у домофона + 2 на видном месте)
   labels: true,
+  normPrivate: 200,       // частный сектор: домов (= листовок) на маршрут, без расклейки и визиток
   center: [73.37, 54.98], zoom: 12,   // Омск
 };
 
@@ -590,7 +591,7 @@ function exportGeo() {
 
 /* ---------- готовые зоны города (нарезаны заранее по OSM, по ~2000 листовок) ---------- */
 // многоэтажки (М-…) и частный сектор (Ч-…: 1 дом = 1 листовка, без расклейки и визиток)
-const PRESET_VER = 2;   // поднять, когда меняются файлы data/ — у всех подтянутся новые зоны
+const PRESET_VER = 3;   // поднять, когда меняются файлы data/ — у всех подтянутся новые зоны
 const PRESET_URLS = ['data/omsk.json', 'data/omsk_private.json'];
 function fetchPresets() {
   return Promise.all(PRESET_URLS.map(async u => {
@@ -676,6 +677,7 @@ function zoneColor(z) {
   if (z.kind === 'private' && !s.fill) return { fill: '#ffcc80', fo: 0.35, stroke: '#8d5a2b' };
   return { fill: s.fill || '#ffffff', fo: s.fill ? (s.fillOpacity ?? 0.6) : 0.35, stroke: s.stroke || '#1b4f8a' };
 }
+const zNorm = z => z?.kind === 'private' ? S.settings.normPrivate : S.settings.norm.leaflets;
 function devClass(v, norm) {
   if (!v) return 'none';
   const d = Math.abs(v - norm) / norm * 100, tol = S.settings.tolerance;
@@ -692,7 +694,7 @@ function balloonHtml(z) {
   const n = S.settings.norm, p = z.plan;
   const row = (t, v, nv) => `<tr><td>${t}</td><td class="n">${fmt(v)}</td><td class="hint">из ${fmt(nv)}</td><td><span class="num ${devClass(v, nv)}">${devText(v, nv)}</span></td></tr>`;
   if (z.kind === 'private') {
-    let h = `<div class="bl"><b>${esc(z.name)}</b> · частный сектор<table>${row('Листовки', p.leaflets, n.leaflets)}</table>`;
+    let h = `<div class="bl"><b>${esc(z.name)}</b> · частный сектор<table>${row('Листовки', p.leaflets, zNorm(z))}</table>`;
     h += `<div class="hint">Только листовки по ящикам: 1 дом = 1 листовка. Расклейки и визиток нет.</div>`;
     h += `<div>Статус: <b>${STATUS[z.status].t}</b>${z.promoter ? ' · ' + esc(z.promoter) : ''}</div>`;
     if (z.done) h += `<div>Сделано: ${fmt(z.done.leaflets)} лист.</div>`;
@@ -705,7 +707,8 @@ function balloonHtml(z) {
   if (z.done) h += `<div>Сделано: ${fmt(z.done.leaflets)} / ${fmt(z.done.cards)} / ${fmt(z.done.posters)}</div>`;
   if (z.buildings) {
     const a = z.buildings.filter(b => b.t === 'a').length;
-    h += `<div class="hint">Домов: ${z.buildings.length} (многоквартирных ${a}, частных ${z.buildings.length - a})</div>`;
+    const r = z.buildings.filter(b => b.src === 'r').length;
+    h += `<div class="hint">Домов: ${a}${r ? `, из них ${r} — точное число квартир по «Реформе ЖКХ», остальные — оценка по площади и этажности` : ''}</div>`;
   }
   return h + '</div>';
 }
@@ -734,7 +737,7 @@ function refreshZone(z) {
   p.properties.set({ hintContent: `${z.name}: ${fmt(z.plan.leaflets)} лист.`, balloonContentBody: balloonHtml(z) });
   const pm = zoneLabels.get(z.id);
   pm.properties.set({ iconContent: z.plan.leaflets ? fmt(z.plan.leaflets) : '?', hintContent: z.name, balloonContentBody: balloonHtml(z) });
-  pm.options.set({ preset: `islands#${PRESET[devClass(z.plan.leaflets, S.settings.norm.leaflets)]}StretchyIcon` });
+  pm.options.set({ preset: `islands#${PRESET[devClass(z.plan.leaflets, zNorm(z))]}StretchyIcon` });
   const onMap = labelCol.indexOf(pm) >= 0;
   if (S.settings.labels && !onMap) labelCol.add(pm);
   if (!S.settings.labels && onMap) labelCol.remove(pm);
@@ -1011,11 +1014,10 @@ function tabZones() {
   const n = S.settings.norm;
   const list = S.zones.filter(z => (!zf || z.status === zf) && (!zq || z.name.toLowerCase().includes(zq.toLowerCase()) || (z.promoter || '').toLowerCase().includes(zq.toLowerCase())));
   const withPlan = S.zones.filter(z => z.plan.leaflets);
-  const inNorm = withPlan.filter(z => devClass(z.plan.leaflets, n.leaflets) === 'ok').length;
-  const avg = withPlan.length ? withPlan.reduce((s, z) => s + z.plan.leaflets, 0) / withPlan.length : 0;
-  let h = `<div class="row"><input id="zq" placeholder="Поиск: зона или промоутер" value="${esc(zq)}">
+  const inNorm = withPlan.filter(z => devClass(z.plan.leaflets, zNorm(z)) === 'ok').length;
+    let h = `<div class="row"><input id="zq" placeholder="Поиск: зона или промоутер" value="${esc(zq)}">
     <select id="zf" style="width:130px"><option value="">Все</option>${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${zf === k ? 'selected' : ''}>${v.t}</option>`).join('')}</select></div>`;
-  h += `<div class="stats">Зон: <b>${S.zones.length}</b> · в норме ${fmt(n.leaflets)}±${S.settings.tolerance}%: <b>${inNorm}</b> из ${withPlan.length} · в среднем <b>${fmt(avg)}</b> лист.</div>`;
+  h += `<div class="stats">Зон: <b>${S.zones.length}</b> · в норме ±${S.settings.tolerance}% (многоэтажки ${fmt(n.leaflets)}, частный сектор ${fmt(S.settings.normPrivate)}): <b>${inNorm}</b> из ${withPlan.length}</div>`;
   if (!S.zones.length) {
     h += `<p class="hint">Зон пока нет. Варианты:<br>1) «Настройки» → «Импорт GeoJSON» — выгрузка из Конструктора Яндекс Карт;<br>2) «Нарезка» → нарисовать район → нарезать маршруты по ${fmt(n.leaflets)} листовок.</p>`;
     return h;
@@ -1026,7 +1028,7 @@ function tabZones() {
       <input type="checkbox" data-act="chk" data-id="${z.id}" ${checked.has(z.id) ? 'checked' : ''} title="Отметить для перенарезки">
       <span class="dot" style="background:${col.fill}"></span>
       <span class="nm">${esc(z.name)}<br><small>${STATUS[z.status].t}${z.promoter ? ' · ' + esc(z.promoter) : ''} · ${z.kind === 'private' ? 'частный сектор' : `виз ${z.plan.cards} · раскл ${z.plan.posters}`}</small></span>
-      <span class="num ${devClass(z.plan.leaflets, n.leaflets)}">${z.plan.leaflets ? fmt(z.plan.leaflets) : '?'}</span></div>`;
+      <span class="num ${devClass(z.plan.leaflets, zNorm(z))}">${z.plan.leaflets ? fmt(z.plan.leaflets) : '?'}</span></div>`;
   }).join('') + `</div>`;
   if (checked.size) h += `<div class="btns"><button class="b primary" data-act="recutChecked">Перенарезать отмеченные (${checked.size}) по ${fmt(n.leaflets)}</button><button class="b" data-act="unchk">Снять отметки</button></div>`;
   const z = zoneById(sel);
@@ -1140,6 +1142,7 @@ function tabSet() {
   const inp = (path, val, step = 1) => `<input type="number" step="${step}" data-s="${path}" value="${val}">`;
   return `<h3>Норма маршрута</h3>
     <div class="grid3"><label>Листовки${inp('norm.leaflets', s.norm.leaflets)}</label><label>Визитки${inp('norm.cards', s.norm.cards)}</label><label>Расклейка${inp('norm.posters', s.norm.posters)}</label></div>
+    <label>Частный сектор: домов (листовок) на маршрут${inp('normPrivate', s.normPrivate)}</label>
     <label>Допуск «в норме», %${inp('tolerance', s.tolerance)}</label>
     <h3>Ставки, ₽ за штуку</h3>
     <div class="grid3"><label>Листовка${inp('rates.leaflet', s.rates.leaflet, 0.01)}</label><label>Визитка${inp('rates.card', s.rates.card, 0.01)}</label><label>Расклейка${inp('rates.poster', s.rates.poster, 0.01)}</label></div>
